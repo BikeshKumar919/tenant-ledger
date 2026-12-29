@@ -1,0 +1,10 @@
+- This ledger records reported events, so negative balances are allowed. It does not authorize payments.
+- A transfer is one record with two client references. Both sides always appear together in the same firm and currency.
+- USD, EUR, GBP and INR use exact two-place decimals. Send strings like `"10.25"`. No FX conversion.
+- Each bulk row commits independently. Retry after interruptions with stable external IDs unique per firm. Changed payloads conflict.
+- Dates are effective dates through UTC today. Backfills can change historical reports. Reversals take effect today.
+- History retains actor and creation time. The API only appends. Production needs restricted DB grants and tamper-resistant audit storage.
+- Local keys and database password are public fixtures. Replace with managed identities, least privilege and database tenant policies before deployment.
+- At 100× load, per-row commits and full balance scans dominate. Batch writes and maintain daily totals with backfill invalidation.
+- I prioritized isolation, retries and auditability over exports, anomaly detection and rate limits. These need operational policy.
+- Schema auto-creation suits one local process. Use versioned migrations before parallel deployments.
