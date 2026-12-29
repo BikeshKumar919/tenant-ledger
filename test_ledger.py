@@ -66,3 +66,35 @@ def test_concurrent_retries(api):
         results = list(pool.map(submit, range(6)))
     assert len({r["id"] for r in results}) == 1
     assert sum(r["status"] == "created" for r in results) == 1
+
+
+def test_history_and_summary(api):
+    rows = [ROW, dict(ROW, external_id="2", amount="0.10", kind="fee"),
+            dict(ROW, external_id="3", kind="transfer", amount="2", destination="c2"),
+            dict(ROW, external_id="4", kind="withdrawal", effective_date="2024-02-01"),
+            dict(ROW, external_id="5", currency="EUR")]
+    assert api.post("/transactions/bulk", headers=A, json=rows).is_success
+    path = "/clients/c1/"
+    assert api.get(path + "balance", headers=B).json() == {}
+    assert api.get(path + "transactions", headers=B).json() == []
+    assert api.get(path + "transactions", headers=SUPPORT).status_code == 403
+    assert api.get(path + "balance", headers=SUPPORT).json() == {"USD": "-2.10", "EUR": "10.20"}
+    assert api.get(path + "balance?as_of=2024-01-31", headers=A).json()["USD"] == "8.10"
+    assert api.get("/clients/c2/balance", headers=A).json() == {"USD": "2.00"}
+    report = api.get(path + "summary?year=2024&month=1", headers=A).json()
+    assert report["USD"] == dict(inflows="10.20", fees="0.10", outflows="2.00", net_change="8.10")
+
+
+def test_reversal_preserves_history(api):
+    entry = api.post("/transactions", headers=A, json=ROW).json()["id"]
+    url = f"/transactions/{entry}/reverse"
+    payload = {"external_id": "undo"}
+    assert api.post(url, headers=B, json=payload).status_code == 404
+    undo = api.post(url, headers=A, json=payload).json()
+    assert api.post(url, headers=A, json=payload).json()["status"] == "duplicate"
+    assert api.post(url, headers=A, json={"external_id": "again"}).status_code == 409
+    assert api.get("/clients/c1/balance", headers=A).json() == {"USD": "0.00"}
+    history = api.get("/clients/c1/transactions", headers=A).json()
+    assert [r["id"] for r in history] == [undo["id"], entry]
+    assert history[0]["reversal_of"] == entry
+    assert history[0]["actor"] == "one"

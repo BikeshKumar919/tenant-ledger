@@ -3,12 +3,12 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Path
+from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
-from auth import Principal, writer
+from auth import Principal, identify, writer
 from database import engine, entries, metadata
 
 
@@ -112,3 +112,62 @@ def bulk(rows: Annotated[list[Any], Field(min_length=1, max_length=500)], user: 
             outcome = {"status": "conflict", "reason": exc.detail}
         results.append({"index": index, **outcome})
     return results
+
+
+@app.post("/transactions/{entry_id}/reverse")
+def reverse(entry_id: Annotated[int, Field(gt=0, le=2**63 - 1)], request: RequestId, user: Advisor):
+    with engine.begin() as db:
+        original = db.execute(select(entries).where(
+            c.tenant == user.tenant, c.id == entry_id
+        )).mappings().first()
+        if not original:
+            raise HTTPException(404, "Entry not found")
+        if original["reversal_of"] is not None:
+            raise HTTPException(409, "Cannot reverse a reversal")
+        data = {key: original[key] for key in ("client_ref", "destination", "kind", "currency", "amount")}
+        data.update(external_id=request.external_id, reversal_of=entry_id, effective_date=today())
+        return record(db, user, data)
+
+
+def account(user, ref):
+    return (c.tenant == user.tenant, or_(c.client_ref == ref, c.destination == ref))
+
+
+def totals(user, ref, start, end):
+    # One transfer row contributes opposite signs to its two clients.
+    signed = case((c.reversal_of.is_(None), c.amount), else_=-c.amount)
+    incoming = or_(c.kind == "deposit", c.destination == ref)
+    inflows = func.sum(case((incoming, signed), else_=0))
+    fees = func.sum(case((c.kind == "fee", signed), else_=0))
+    outgoing = (c.client_ref == ref) & c.kind.in_(["withdrawal", "transfer"])
+    outflows = func.sum(case((outgoing, signed), else_=0))
+    stmt = select(
+        c.currency, inflows.label("inflows"), outflows.label("outflows"),
+        fees.label("fees"), (inflows - fees - outflows).label("net_change")
+    ).where(*account(user, ref), c.effective_date.between(start, end)).group_by(c.currency)
+    with engine.connect() as db:
+        return {row.currency: {k: format(v, ".2f") for k, v in row._mapping.items()
+                               if k != "currency"} for row in db.execute(stmt)}
+
+
+@app.get("/clients/{ref}/balance")
+def balance(ref: Reference, user: Annotated[Principal, Depends(identify)], as_of: date | None = None):
+    amounts = totals(user, ref, date.min, as_of or today())
+    return {currency: values["net_change"] for currency, values in amounts.items()}
+
+
+@app.get("/clients/{ref}/summary")
+def summary(ref: Reference, user: Advisor, year: Annotated[int, Query(ge=1, le=9999)],
+            month: Annotated[int, Query(ge=1, le=12)]):
+    from calendar import monthrange
+    return totals(user, ref, date(year, month, 1), date(year, month, monthrange(year, month)[1]))
+
+
+@app.get("/clients/{ref}/transactions")
+def history(ref: Reference, user: Advisor, limit: Annotated[int, Query(ge=1, le=200)] = 50,
+            before_id: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
+    stmt = select(entries).where(*account(user, ref)).order_by(c.id.desc()).limit(limit)
+    if before_id is not None:
+        stmt = stmt.where(c.id < before_id)
+    with engine.connect() as db:
+        return [dict(row, amount=str(row["amount"])) for row in db.execute(stmt).mappings()]
