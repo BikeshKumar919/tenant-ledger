@@ -1,10 +1,11 @@
+from calendar import monthrange
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, WithJsonSchema, field_validator, model_validator
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 
@@ -38,14 +39,22 @@ class Movement(RequestId):
     destination: Reference | None = None
     kind: Literal["deposit", "withdrawal", "fee", "transfer"]
     currency: Literal["USD", "EUR", "GBP", "INR"]
-    amount: Decimal = Field(gt=0, max_digits=18, decimal_places=2)
+    amount: Annotated[Decimal, WithJsonSchema({
+        "type": "string", "examples": ["123.45"],
+        "description": "Positive decimal string, at most 16 whole and 2 fractional digits."
+    })] = Field(gt=0, max_digits=18, decimal_places=2)
     effective_date: date
 
     @field_validator("amount", mode="before")
     @classmethod
     def exact_input(cls, value):
-        if type(value) not in (int, str):
-            raise ValueError("Use a decimal string or whole number")
+        if not isinstance(value, str) or len(value) > 19:
+            raise ValueError("Use a decimal string of at most 19 characters")
+        whole, dot, fraction = value.partition(".")
+        if not value.isascii() or not whole.isdigit() or (dot and not (
+            fraction.isdigit() and len(fraction) <= 2
+        )):
+            raise ValueError("Use digits with up to two decimal places")
         return value
 
     @field_validator("effective_date", mode="before")
@@ -75,11 +84,19 @@ def record(db, user, data):
     existing = db.execute(select(entries).where(
         c.tenant == user.tenant, c.external_id == data["external_id"]
     )).mappings().first()
-    if existing and existing["reversal_of"] == data.get("reversal_of") and all(
-        existing[key] == value for key, value in data.items()
-    ):
+    if existing and matches(existing, data):
         return {"status": "duplicate", "id": existing["id"]}
     raise HTTPException(409, "Conflicting external ID or already reversed")
+
+
+def matches(existing, data):
+    # Only the target ID is supplied by the caller for a reversal.
+    # The server assigns its date once, even if retried after midnight.
+    if "reversal_of" in data:
+        return existing["reversal_of"] == data["reversal_of"]
+    return existing["reversal_of"] is None and all(
+        existing[key] == value for key, value in data.items()
+    )
 
 
 @app.get("/health")
@@ -159,7 +176,6 @@ def balance(ref: Reference, user: Annotated[Principal, Depends(identify)], as_of
 @app.get("/clients/{ref}/summary")
 def summary(ref: Reference, user: Advisor, year: Annotated[int, Query(ge=1, le=9999)],
             month: Annotated[int, Query(ge=1, le=12)]):
-    from calendar import monthrange
     return totals(user, ref, date(year, month, 1), date(year, month, monthrange(year, month)[1]))
 
 

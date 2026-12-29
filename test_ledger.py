@@ -98,3 +98,24 @@ def test_reversal_preserves_history(api):
     assert [r["id"] for r in history] == [undo["id"], entry]
     assert history[0]["reversal_of"] == entry
     assert history[0]["actor"] == "one"
+
+
+def test_transfer_reversal_retry_next_day(api, monkeypatch):
+    from datetime import date
+    transfer = dict(ROW, kind="transfer", destination="c2")
+    entry = api.post("/transactions", headers=A, json=transfer).json()["id"]
+    url = f"/transactions/{entry}/reverse"
+    monkeypatch.setattr(main, "today", lambda: date(2024, 1, 2))
+    assert api.post(url, headers=A, json={"external_id": "undo"}).json()["status"] == "created"
+    monkeypatch.setattr(main, "today", lambda: date(2024, 1, 3))
+    assert api.post(url, headers=A, json={"external_id": "undo"}).json()["status"] == "duplicate"
+    for ref in ("c1", "c2"):
+        assert api.get(f"/clients/{ref}/balance", headers=A).json() == {"USD": "0.00"}
+
+
+def test_amount_boundaries_and_conflict(api):
+    assert api.post("/transactions", headers=A, json=ROW).is_success
+    for amount in ["1e9", "NaN", "1.000", "10000000000000000.00", "0.00"]:
+        assert api.post("/transactions", headers=A, json=dict(ROW, amount=amount)).status_code == 422
+    assert api.post("/transactions", headers=A, json=dict(ROW, amount="12")).status_code == 409
+    assert api.get("/clients/c1/balance", headers=A).json() == {"USD": "10.20"}
