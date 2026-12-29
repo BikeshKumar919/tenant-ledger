@@ -36,10 +36,10 @@ def api(monkeypatch):
 
 
 def test_partial_batch(api):
-    rows = [ROW, {}, None, ROW, dict(ROW, amount="11"), dict(ROW, external_id="r2")]
+    rows = [ROW, {}, None, dict(ROW, external_id="bad\x00id"), ROW, dict(ROW, amount="11"), dict(ROW, external_id="r2")]
     response = api.post("/transactions/bulk", headers=A, json=rows)
     assert [r["status"] for r in response.json()] == [
-        "created", "invalid", "invalid", "duplicate", "conflict", "created"
+        "created", "invalid", "invalid", "invalid", "duplicate", "conflict", "created"
     ]
     assert api.post("/transactions", headers=B, json=ROW).json()["status"] == "created"
 

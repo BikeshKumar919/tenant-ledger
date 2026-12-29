@@ -4,7 +4,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, WithJsonSchema, field_validator, model_validator
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
@@ -19,7 +19,12 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title="Tenant Ledger", lifespan=lifespan)
+app = FastAPI(
+    title="Tenant Ledger", lifespan=lifespan,
+    description="Authorize with demo-a or demo-b for separate firms. "
+                "demo-support can only read balances in firm A. "
+                "To transfer, set kind to transfer and destination to another client reference.",
+)
 c = entries.c
 Advisor = Annotated[Principal, Depends(writer)]
 Reference = Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")]
@@ -31,7 +36,7 @@ def today():
 
 class RequestId(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    external_id: str = Field(min_length=1, max_length=100)
+    external_id: str = Field(min_length=1, max_length=100, pattern=r"^[^\x00-\x1f]+$")
 
 
 class Movement(RequestId):
@@ -112,8 +117,15 @@ def post(row: Movement, user: Advisor):
         return record(db, user, row.model_dump())
 
 
+EXAMPLE = dict(external_id="custodian-1", client_ref="C1", amount="20.10",
+               currency="USD", effective_date="2024-01-31", kind="deposit")
+
+
 @app.post("/transactions/bulk")
-def bulk(rows: Annotated[list[Any], Field(min_length=1, max_length=500)], user: Advisor):
+def bulk(rows: Annotated[list[Any], Body(
+    min_length=1, max_length=500, examples=[[EXAMPLE, dict(EXAMPLE, amount="-1"), EXAMPLE]]
+)], user: Advisor):
+    """Submit up to 500 transaction objects. Results use zero-based input indexes."""
     results = []
     for index, raw in enumerate(rows):
         try:
@@ -169,6 +181,7 @@ def totals(user, ref, start, end):
 
 @app.get("/clients/{ref}/balance")
 def balance(ref: Reference, user: Annotated[Principal, Depends(identify)], as_of: date | None = None):
+    """Return balances by currency through the given date, inclusive. Empty accounts return {}."""
     amounts = totals(user, ref, date.min, as_of or today())
     return {currency: values["net_change"] for currency, values in amounts.items()}
 
@@ -176,6 +189,7 @@ def balance(ref: Reference, user: Annotated[Principal, Depends(identify)], as_of
 @app.get("/clients/{ref}/summary")
 def summary(ref: Reference, user: Advisor, year: Annotated[int, Query(ge=1, le=9999)],
             month: Annotated[int, Query(ge=1, le=12)]):
+    """Fees are separate from outflows. Reversals reduce the original category in their own month."""
     return totals(user, ref, date(year, month, 1), date(year, month, monthrange(year, month)[1]))
 
 
